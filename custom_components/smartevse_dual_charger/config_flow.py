@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
+import re
 from typing import Any
 from urllib.parse import urlparse
 
@@ -81,6 +83,9 @@ from .wled import (
 )
 
 CONF_SETUP_WLED = "setup_wled"
+# Addresses the reconfigure step may change in the existing entry.
+ADDRESS_KEYS = (CONF_SMARTEVSE_1_BASE_URL, CONF_SMARTEVSE_2_BASE_URL, CONF_WLED_URL)
+_DNS_LABEL = re.compile(r"(?!-)[A-Za-z0-9-]{1,63}(?<!-)")
 # Usable battery capacity override for Intelligent charging: 0 = automatic,
 # otherwise a realistic car battery size.
 BATTERY_CAPACITY_OPTION_KEYS = (CONF_VEHICLE_1_BATTERY_CAPACITY_KWH, CONF_VEHICLE_2_BATTERY_CAPACITY_KWH)
@@ -94,9 +99,9 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     CONF_VEHICLE_1_CONNECTION_STATUS_ENTITY: "sensor.volvo_xc40_charging_connection_status",
     CONF_VEHICLE_2_BATTERY_ENTITY: "sensor.volvo_ex30_battery",
     CONF_VEHICLE_2_CONNECTION_STATUS_ENTITY: "sensor.volvo_ex30_charging_connection_status",
-    CONF_SMARTEVSE_1_BASE_URL: "192.168.0.234",
-    CONF_SMARTEVSE_2_BASE_URL: "192.168.0.44",
-    CONF_WLED_URL: "192.168.0.81",
+    CONF_SMARTEVSE_1_BASE_URL: "192.168.20.242",
+    CONF_SMARTEVSE_2_BASE_URL: "192.168.20.44",
+    CONF_WLED_URL: "192.168.20.81",
     CONF_MAINS_L1_ENTITY: "sensor.shelly_pro_3em_1_phase_a_current",
     CONF_MAINS_L2_ENTITY: "sensor.shelly_pro_3em_1_phase_b_current",
     CONF_MAINS_L3_ENTITY: "sensor.shelly_pro_3em_1_phase_c_current",
@@ -121,20 +126,63 @@ def _entity_selector(domain: str) -> selector.EntitySelector:
     )
 
 
-def _url_or_host(value: str) -> str:
-    """Validate a URL/IP or host-like input."""
+def _valid_host(host: str) -> bool:
+    """True for an IPv4/IPv6 address or an RFC 1123 DNS name."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return True
+    name = host.removesuffix(".")
+    if not name or len(name) > 253:
+        return False
+    labels = name.split(".")
+    # A name made only of numbers is a mistyped IPv4 address (192.168.20.300).
+    if all(label.isdigit() for label in labels):
+        return False
+    return all(_DNS_LABEL.fullmatch(label) for label in labels)
+
+
+def _url_or_host(value: Any) -> str:
+    """Validate an IP address, DNS name or http(s) URL to one device.
+
+    Raises only vol.Invalid, so a bad address is a form error and never a crash.
+    """
+    if not isinstance(value, str):
+        raise vol.Invalid("invalid_url")
     normalized = value.strip()
     if not normalized:
         raise vol.Invalid("empty")
-    parsed = urlparse(normalized if "://" in normalized else f"http://{normalized}")
-    if not parsed.hostname:
+    if any(char.isspace() for char in normalized):
+        raise vol.Invalid("invalid_url")
+    try:
+        parsed = urlparse(normalized if "://" in normalized else f"http://{normalized}")
+        host = parsed.hostname
+        parsed.port  # noqa: B018 - raises ValueError for a port outside 0-65535
+    except ValueError as err:
+        raise vol.Invalid("invalid_url") from err
+    if parsed.scheme not in ("http", "https") or not host or not _valid_host(host):
+        raise vol.Invalid("invalid_url")
+    if parsed.port == 0 or parsed.username is not None or parsed.password is not None:
+        raise vol.Invalid("invalid_url")
+    if parsed.query or parsed.fragment or parsed.params:
         raise vol.Invalid("invalid_url")
     return normalized
 
 
-def _wled_url_or_host(value: str) -> str:
+def _wled_url_or_host(value: Any) -> str:
     """Validate and normalize a WLED URL/IP to its base URL."""
     return normalize_wled_base_url(_url_or_host(value)).removesuffix("/")
+
+
+def _address_marker(key: str, default: Any, *, required: bool = True) -> vol.Marker:
+    """Schema key of one device address field (setup and reconfigure forms).
+
+    The field itself is always a plain TextSelector.
+    """
+    marker = vol.Required if required else vol.Optional
+    return marker(key, default="" if default is None else str(default))
 
 
 def _parse_presets_json(value: str) -> dict[str, Any]:
@@ -370,6 +418,48 @@ class SmartEVSEDualChargerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data=pending_user_input,
         )
 
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> config_entries.ConfigFlowResult:
+        """Change the charger and WLED addresses of the existing entry in place.
+
+        Only the three address keys in entry.data change; the entry ID, unique ID,
+        options and entry-scoped stores stay, and the entry is reloaded.
+        """
+        entry = self._get_reconfigure_entry()
+        await self.async_set_unique_id(DOMAIN)
+        self._abort_if_unique_id_mismatch()
+        # WLED is optional at setup: then the field may stay blank. Once configured,
+        # an address is required (this form does not turn WLED off).
+        wled_required = bool(entry.data.get(CONF_WLED_URL))
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            data_updates: dict[str, Any] = {}
+            for key in (CONF_SMARTEVSE_1_BASE_URL, CONF_SMARTEVSE_2_BASE_URL):
+                try:
+                    data_updates[key] = _url_or_host(user_input.get(key, ""))
+                except vol.Invalid:
+                    errors[key] = "invalid_address"
+            wled_input = str(user_input.get(CONF_WLED_URL) or "").strip()
+            if wled_input or wled_required:
+                try:
+                    data_updates[CONF_WLED_URL] = _wled_url_or_host(wled_input)
+                except vol.Invalid:
+                    errors[CONF_WLED_URL] = "invalid_address"
+            if not errors:
+                LOGGER.info("Reconfiguring SmartEVSE Dual Charger addresses for entry %s", entry.entry_id)
+                return self.async_update_reload_and_abort(entry, data_updates=data_updates)
+
+        values = {**entry.data, **(user_input or {})}
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self._build_reconfigure_schema(values, wled_required=wled_required),
+            errors=errors,
+            description_placeholders={
+                "wled_led_count": str(entry.data.get(CONF_WLED_LED_COUNT, "—")),
+                "wled_led_offset": str(entry.data.get(CONF_WLED_LED_OFFSET, "—")),
+            },
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> config_entries.OptionsFlow:
@@ -382,8 +472,8 @@ class SmartEVSEDualChargerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return vol.Schema(
             {
                 vol.Required(CONF_NAME, default=user_input.get(CONF_NAME, DEFAULT_NAME)): selector.TextSelector(),
-                vol.Required(CONF_SMARTEVSE_1_BASE_URL, default=user_input.get(CONF_SMARTEVSE_1_BASE_URL, "")): selector.TextSelector(),
-                vol.Required(CONF_SMARTEVSE_2_BASE_URL, default=user_input.get(CONF_SMARTEVSE_2_BASE_URL, "")): selector.TextSelector(),
+                _address_marker(CONF_SMARTEVSE_1_BASE_URL, user_input.get(CONF_SMARTEVSE_1_BASE_URL)): selector.TextSelector(),
+                _address_marker(CONF_SMARTEVSE_2_BASE_URL, user_input.get(CONF_SMARTEVSE_2_BASE_URL)): selector.TextSelector(),
                 vol.Required(
                     CONF_SETUP_WLED,
                     default=bool(user_input.get(CONF_SETUP_WLED, False)),
@@ -414,6 +504,16 @@ class SmartEVSEDualChargerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_SCHEDULE_ENTITY,
                     default=_optional_entity_default(user_input, CONF_SCHEDULE_ENTITY),
                 ): _entity_selector("schedule"),
+            }
+        )
+
+    def _build_reconfigure_schema(self, values: dict[str, Any], *, wled_required: bool) -> vol.Schema:
+        """Build the reconfigure step schema: the three device addresses only."""
+        return vol.Schema(
+            {
+                _address_marker(CONF_SMARTEVSE_1_BASE_URL, values.get(CONF_SMARTEVSE_1_BASE_URL)): selector.TextSelector(),
+                _address_marker(CONF_SMARTEVSE_2_BASE_URL, values.get(CONF_SMARTEVSE_2_BASE_URL)): selector.TextSelector(),
+                _address_marker(CONF_WLED_URL, values.get(CONF_WLED_URL), required=wled_required): selector.TextSelector(),
             }
         )
 
@@ -448,7 +548,7 @@ class SmartEVSEDualChargerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         user_input = user_input or {}
         return vol.Schema(
             {
-                vol.Required(CONF_WLED_URL, default=user_input.get(CONF_WLED_URL, CONFIG_DEFAULTS[CONF_WLED_URL])): selector.TextSelector(),
+                _address_marker(CONF_WLED_URL, user_input.get(CONF_WLED_URL, CONFIG_DEFAULTS[CONF_WLED_URL])): selector.TextSelector(),
                 vol.Required(
                     CONF_WLED_LED_COUNT,
                     default=int(user_input.get(CONF_WLED_LED_COUNT, DEFAULT_WLED_LED_COUNT)),

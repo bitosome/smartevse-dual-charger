@@ -43,13 +43,28 @@
           "wled_led_offset": "WLED LED offset",
           "wled_presets_json": "WLED presets JSON"
         }
+      },
+      "reconfigure": {
+        "title": "Change device addresses",
+        "description": "Change where Home Assistant reaches both SmartEVSE chargers and the WLED controller, for example after a network or DHCP change. Enter an IP address or a DNS name (http:// or https:// is optional). Saving reloads the integration in place: entities, Intelligent charging, charging costs and reminders are kept. The WLED LED layout is unchanged ({wled_led_count} LEDs, offset {wled_led_offset}).",
+        "data": {
+          "smartevse_1_base_url": "SmartEVSE 1 address",
+          "smartevse_2_base_url": "SmartEVSE 2 address",
+          "wled_url": "WLED controller address"
+        },
+        "data_description": {
+          "smartevse_1_base_url": "IP address or DNS name, e.g. 192.168.20.242 or smartevse-1.local.",
+          "smartevse_2_base_url": "IP address or DNS name, e.g. 192.168.20.44.",
+          "wled_url": "Base address only, e.g. http://192.168.20.81 (no /json/state). Leave blank only if WLED was never set up."
+        }
       }
     },
     "error": {
       "invalid_url": "One or more endpoint URLs/IPs are invalid.",
       "invalid_json": "The WLED presets JSON is invalid.",
       "wled_url_required": "A WLED URL/IP is required before presets can be recreated.",
-      "wled_preset_setup_failed": "Unable to recreate WLED presets. Check Home Assistant logs."
+      "wled_preset_setup_failed": "Unable to recreate WLED presets. Check Home Assistant logs.",
+      "invalid_address": "Enter a valid IP address or DNS name, optionally with http:// or https:// and a port."
     },
     "abort": {
       "already_configured": "The SmartEVSE dual charger controller is already configured."

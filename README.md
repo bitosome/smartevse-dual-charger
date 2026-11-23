@@ -2,7 +2,7 @@
 
 Home Assistant custom integration for two standalone SmartEVSE chargers sharing one feeder.
 
-Version: `0.0.17.0`
+Version: `0.0.18.0`
 
 This project is for the setup where Home Assistant decides which charger may run, while each SmartEVSE still does its own feeder protection in built-in `Smart` mode.
 
@@ -123,9 +123,9 @@ Current prefilled defaults:
 | Vehicle 1 connection-status sensor | `sensor.volvo_xc40_charging_connection_status` |
 | Vehicle 2 battery sensor | `sensor.volvo_ex30_battery` |
 | Vehicle 2 connection-status sensor | `sensor.volvo_ex30_charging_connection_status` |
-| SmartEVSE 1 base URL/IP | `192.168.0.234` |
-| SmartEVSE 2 base URL/IP | `192.168.0.44` |
-| WLED URL/IP | `192.168.0.81` |
+| SmartEVSE 1 base URL/IP | `192.168.20.242` |
+| SmartEVSE 2 base URL/IP | `192.168.20.44` |
+| WLED URL/IP | `192.168.20.81` |
 | Mains L1 | `sensor.shelly_pro_3em_1_phase_a_current` |
 | Mains L2 | `sensor.shelly_pro_3em_1_phase_b_current` |
 | Mains L3 | `sensor.shelly_pro_3em_1_phase_c_current` |
@@ -182,6 +182,38 @@ The runtime number entities reflect the live values and can be changed directly 
 
 The options flow does not edit WLED layout fields directly. If WLED is already configured, the recreate checkbox reuses the stored WLED URL/IP, LED count, LED offset, and presets JSON.
 Changing Vehicle 1 or Vehicle 2 updates the connected-EV labels after the entry reloads. It does not rename SmartEVSE 1 or SmartEVSE 2.
+
+## Changing device addresses (Reconfigure)
+
+When a charger or the WLED controller gets a new address (a DHCP change, a move to
+another VLAN), change it in the UI:
+
+**Settings → Devices & services → SmartEVSE Dual Charger → ⋮ → Reconfigure**
+
+The form shows the current values and changes only these three:
+
+| Field | Accepts | Stored as |
+| --- | --- | --- |
+| SmartEVSE 1 address | IP address or DNS name, optionally with `http://`/`https://` and a port | as typed, trimmed |
+| SmartEVSE 2 address | same | as typed, trimmed |
+| WLED controller address | same; a trailing `/json/state`, `/json`, `/presets.json` or `/upload` is removed | base URL, e.g. `http://192.168.20.81` |
+
+- Rejected: empty values, spaces, mistyped IPv4 addresses (`192.168.20.300`), ports
+  outside 1–65535, user names or passwords, query strings, and schemes other than
+  `http`/`https`. Write an IPv6 address in brackets: `[fd00::20]`. The same rules apply
+  to the first setup.
+- The addresses are not contacted when you save, so an address can be saved while a
+  charger is offline; that charger shows as unavailable until it answers.
+- **Save** updates the existing entry and reloads the integration in place. The entry ID,
+  unique ID, options, entity IDs and the entry's stores (`.intelligent`,
+  `.charging_costs`, `.schedule_reminders` and the controller state) are kept, and the
+  mains and EV-meter pushes restart with the new addresses. Home Assistant Core does
+  not need to be stopped and `.storage` is not edited by hand.
+- The WLED LED count and offset are shown but not changed. Changing the WLED address
+  does not rebuild its presets; use the recreate checkbox in the options for that.
+- If WLED was never set up, the WLED field can stay blank. Reconfigure does not turn
+  WLED off once it is configured (turn off **WLED push** in the options instead).
+- Diagnostics keep redacting all three addresses.
 
 ## Charge Triggers and Precedence
 
@@ -1373,3 +1405,13 @@ installation without a charging schedule.
 
 Not changed: the extra charging of the second car still begins where the first car's
 ends, and only after the hours planned for the other car's minimum.
+
+## Device addresses can be changed in the UI (0.0.18.0)
+
+After both SmartEVSE chargers and the WLED controller moved to the IoT VLAN
+(192.168.20.0/24), the addresses could only be repaired by stopping Core and editing
+`core.config_entries` by hand. The integration now has a **Reconfigure** step for the
+three addresses (see "Changing device addresses" above), which updates the entry in
+place and reloads it. Address checking is stricter in both the setup and the
+reconfigure forms, and a malformed address such as `http://[::1` is now a form error
+instead of a failed flow. The setup defaults are the current 192.168.20.x addresses.
