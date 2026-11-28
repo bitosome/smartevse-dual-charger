@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import HomeAssistant
@@ -33,6 +34,16 @@ async def async_setup_entry(
                 "intelligent_enabled",
                 "intelligent_charge",
                 controller.async_set_intelligent_enabled,
+            ),
+            # Skip the car on one charger until it is unplugged (0.0.19.0).
+            *(
+                ControllerSwitchEntity(
+                    entry,
+                    f"{smartevse_key}_skip_charging",
+                    f"{smartevse_key}_skip_charging",
+                    partial(controller.async_set_skip_charging, smartevse_key),
+                )
+                for smartevse_key in ("smartevse_1", "smartevse_2")
             ),
         ]
     )

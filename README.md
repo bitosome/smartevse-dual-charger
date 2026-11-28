@@ -2,7 +2,7 @@
 
 Home Assistant custom integration for two standalone SmartEVSE chargers sharing one feeder.
 
-Version: `0.0.18.0`
+Version: `0.0.19.0`
 
 This project is for the setup where Home Assistant decides which charger may run, while each SmartEVSE still does its own feeder protection in built-in `Smart` mode.
 
@@ -340,6 +340,8 @@ The tables below assume charging is allowed by the active trigger gate. If charg
 | Connected but session complete | Connected and unfinished | First-policy | SmartEVSE 2 charges continuously. Duty cycle is not used. |
 | Connected and unfinished | Connected but session complete | First-policy | SmartEVSE 1 charges continuously. Duty cycle is not used. |
 | Connected but session complete | Connected but session complete | Any | Controller goes `blocked` with `all_connected_evs_complete`. |
+| Connected and skipped | Connected and unfinished | Any | SmartEVSE 2 charges continuously (0.0.19.0). |
+| Connected and skipped | Connected and skipped, or complete | Any | Controller goes `blocked` with `connected_evs_skipped` (0.0.19.0). |
 
 #### Fixed-Policy Scenarios
 
@@ -353,6 +355,7 @@ The tables below assume charging is allowed by the active trigger gate. If charg
 | `SmartEVSE 2 only` | API unavailable | Any | Controller blocks with `smartevse_2_api_unavailable`. |
 | `SmartEVSE 1 only` | Connected but session complete | Any | Controller blocks with `smartevse_1_only_selected_ev_already_complete`. |
 | `SmartEVSE 2 only` | Connected but session complete | Any | Controller blocks with `smartevse_2_only_selected_ev_already_complete`. |
+| `SmartEVSE N only` | Connected and skipped | Any | Controller blocks with `smartevse_N_only_selected_ev_skipped` (0.0.19.0). |
 
 #### Connection and Disconnection During Charging
 
@@ -821,6 +824,7 @@ disk), the learning stays unsaved in memory and is saved again later. In both ca
 | `intelligent_vehicle_not_accepting` | no | Nothing left to plan, but a car below its minimum does not draw power. |
 | `intelligent_charging_complete` | no | Nothing left to plan; a car's session completed below its minimum (or its level is unknown). |
 | `smartevse_N_only_waiting_for_selected_ev` | no | `SmartEVSE N only` is selected and the only connected car is on the other charger. |
+| `intelligent_charging_skipped` | no | Every connected car Intelligent charging could charge is skipped (0.0.19.0). |
 | `intelligent_waiting_for_connected_ev` | no | No car is connected. |
 | `intelligent_identifying_vehicle` | no | A new car is being identified. |
 | `intelligent_planned_outlet_unavailable` | no | The planned charger is unavailable or disconnected, or a car that may still need charge is on a charger that is off the API. |
@@ -1026,6 +1030,8 @@ Presets are recreated mainly as a setup/bootstrap asset set. Runtime control is 
 - `Charge with schedule`
 - `Schedule acceptable price`
 - `Intelligent charging`
+- `SmartEVSE 1 skip charging`, `SmartEVSE 2 skip charging` (0.0.19.0): the car on that
+  charger is not charged until it is unplugged; see "Skip a car's charge" below.
 
 ### Numbers
 
@@ -1415,3 +1421,32 @@ three addresses (see "Changing device addresses" above), which updates the entry
 place and reloads it. Address checking is stricter in both the setup and the
 reconfigure forms, and a malformed address such as `http://[::1` is now a form error
 instead of a failed flow. The setup defaults are the current 192.168.20.x addresses.
+
+## Skip a car's charge (0.0.19.0)
+
+With two cars plugged in, the owner may not want one of them charged tonight. Each
+charger has a switch, **SmartEVSE 1 skip charging** and **SmartEVSE 2 skip charging**
+(the card's "Skip this charge" button on the car's tile):
+
+- **On:** the car on that charger is not charged in any mode. Intelligent charging
+  leaves it out of the plan (status `excluded`, `skipped: true` in the payload, no blocks,
+  no cost and no saving), so the plan, the totals and the comparison with "Charge with
+  schedule" are worked out again for the other car alone, which has the chargers to
+  itself. "Charge with schedule" and Force charge pass the skipped car over too.
+- **Off:** the car is planned and charged again from the next cycle.
+- **Unplug:** a skip lasts for one plug-in; an observed unplug turns it off. A blip of
+  the charger's API is not an unplug.
+- **Restart:** the skip is saved when it is switched and survives a Home Assistant
+  restart or a reload of the integration. A car unplugged while Home Assistant was down
+  is seen at the first poll and its skip ends then; a car unplugged and plugged in
+  again while it was down cannot be told apart and stays skipped.
+- Only a connected car can be skipped (turning it on without a car is an error).
+- With every connected car skipped, nothing charges: the Intelligent status is
+  `skipped` ("Charging skipped") with reason `intelligent_charging_skipped`; outside
+  Intelligent charging the controller is `blocked` with `connected_evs_skipped`, or
+  `smartevse_N_only_selected_ev_skipped` under a "SmartEVSE N only" policy.
+- The payload's `entities.skip_charging` names the two switches for the card.
+
+Nothing else is set by hand: the skip is the owner's choice for one plug-in, like
+unplugging the car, and it is not learned from.
+

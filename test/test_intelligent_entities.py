@@ -68,7 +68,7 @@ EXISTING_UNIQUE_KEYS = {
     "time": set(),
 }
 NEW_UNIQUE_KEYS = {
-    "switch": {"intelligent_charge"},
+    "switch": {"intelligent_charge", "smartevse_1_skip_charging", "smartevse_2_skip_charging"},
     "number": {"vehicle_1_minimum_charge", "vehicle_2_minimum_charge"},
     "select": set(),
     "sensor": {"intelligent_status", "intelligent_planned_cost", "intelligent_planned_saving",
@@ -530,7 +530,7 @@ class VersionTests(unittest.TestCase):
     def test_version_matches_manifest_and_readme(self):
         manifest = json.loads((PACKAGE / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(VERSION, manifest["version"])
-        self.assertEqual(VERSION, "0.0.18.0")
+        self.assertEqual(VERSION, "0.0.19.0")
         # Review round 3: no after_dependency on the price integration — HA refuses to set
         # up an integration whose after_dependency failed, which would stop Schedule/Force
         # too. The registry-based derivation works in any setup order.

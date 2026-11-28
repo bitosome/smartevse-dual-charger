@@ -70,6 +70,7 @@ from .const import (
     INTELLIGENT_STATUS_OVERRIDDEN,
     INTELLIGENT_STATUS_PLANNED,
     INTELLIGENT_STATUS_REACHED,
+    INTELLIGENT_STATUS_SKIPPED,
     INTELLIGENT_STORAGE_KEY,
     LOGGER,
     MINIMUM_CHARGE_MAX,
@@ -82,6 +83,7 @@ from .const import (
     REASON_INTELLIGENT_NOT_ACCEPTING,
     REASON_INTELLIGENT_TARGETS_REACHED,
     REASON_ONLY_WAITING_FOR_SELECTED_EV,
+    REASON_INTELLIGENT_SKIPPED,
     REASON_INTELLIGENT_NO_PRICE_DATA,
     REASON_INTELLIGENT_OUTLET_UNAVAILABLE,
     REASON_INTELLIGENT_WAITING,
@@ -144,6 +146,11 @@ EMERGENCY_OVERHEAD = timedelta(minutes=10)
 # Unique-id keys of the Intelligent entities (§4): f"{entry_id}_{key}".
 ENTITY_KEYS: dict[str, Any] = {
     "intelligent_charge": ("switch", "intelligent_charge"),
+    # Skip the car on this charger until it is unplugged (0.0.19.0).
+    "skip_charging": {
+        "smartevse_1": ("switch", "smartevse_1_skip_charging"),
+        "smartevse_2": ("switch", "smartevse_2_skip_charging"),
+    },
     "vehicle_1": {
         "ready_by": ("time", "vehicle_1_ready_by"),
         "minimum_charge": ("number", "vehicle_1_minimum_charge"),
@@ -514,6 +521,8 @@ class PlanInput:
     reached: bool = False
     # Held off because it did not draw (§6.4); part of ``done``.
     not_accepting: bool = False
+    # Skipped by the owner until it is unplugged (0.0.19.0); part of ``excluded``.
+    skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -537,6 +546,7 @@ class OutletPayloadInput:
     not_accepting: bool = False
     identifying: bool = False
     excluded: bool = False
+    skipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -1423,10 +1433,14 @@ class IntelligentCharging:
             elif short:
                 reason = REASON_INTELLIGENT_CHARGING_COMPLETE
         if outlet is None and cars and all(car.excluded for car in cars):
-            # The only connected car is kept out by a "SmartEVSE N only" policy.
-            selected = next((key for key in OUTLETS if key not in inputs), None)
-            if selected is not None:
-                reason = REASON_ONLY_WAITING_FOR_SELECTED_EV.format(smartevse_key=selected)
+            if any(item.skipped for item in inputs.values()):
+                # Every car Intelligent could charge is skipped by the owner (0.0.19.0).
+                reason = REASON_INTELLIGENT_SKIPPED
+            else:
+                # The only connected car is kept out by a "SmartEVSE N only" policy.
+                selected = next((key for key in OUTLETS if key not in inputs), None)
+                if selected is not None:
+                    reason = REASON_ONLY_WAITING_FOR_SELECTED_EV.format(smartevse_key=selected)
         block_start = previous.block_start if bridged and previous is not None else None
         if outlet is not None and block_start is None:
             car = plan.car(outlet)
@@ -1546,7 +1560,7 @@ class IntelligentCharging:
             outlets[outlet] = None if facts is None else [
                 facts.available, facts.charging, facts.vehicle, facts.settings_key, soc, facts.soc_source,
                 facts.target, facts.car_limit, facts.minimum, facts.ready_by, facts.car_timer,
-                iso_minute(item.deadline), item.overrun, item.not_accepting, item.identifying, item.excluded,
+                iso_minute(item.deadline), item.overrun, item.not_accepting, item.identifying, item.excluded, item.skipped,
                 car.status if car else None, car.feasible if car else None,
                 # Every planner input the payload depends on (a charge-policy change
                 # moves the order and blocks without changing anything above).
@@ -1758,6 +1772,9 @@ class IntelligentCharging:
             "not_accepting": bool(item.not_accepting),
             "car_timer": bool(facts.car_timer),
             "queue_after": order[position - 1] if position > 0 else None,
+            # The owner skipped this car until it is unplugged (0.0.19.0): it is not
+            # planned and the other car's plan has the chargers to itself.
+            "skipped": bool(item.skipped),
             "top_up": bool(car.top_up) if car is not None else False,
             "top_up_cost": None if hide_money or car is None else car.top_up_cost,
             # Level the plan reaches with the extra charging in cheap hours (None when
@@ -1931,6 +1948,10 @@ class IntelligentCharging:
         if ctx.overridden:
             return INTELLIGENT_STATUS_OVERRIDDEN
         entries = [entry for entry in chargers.values() if entry is not None]
+        if entries and all(entry["status"] == cp.STATUS_EXCLUDED for entry in entries) \
+                and any(entry.get("skipped") for entry in entries):
+            # Every connected car is skipped by the owner (0.0.19.0).
+            return INTELLIGENT_STATUS_SKIPPED
         if not entries or all(entry["status"] == cp.STATUS_EXCLUDED for entry in entries):
             # No car Intelligent may charge (only one kept out by charge policy).
             return INTELLIGENT_STATUS_NO_EV

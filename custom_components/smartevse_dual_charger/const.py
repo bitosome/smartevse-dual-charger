@@ -9,7 +9,7 @@ from homeassistant.const import Platform
 
 DOMAIN = "smartevse_dual_charger"
 NAME = "SmartEVSE Dual Charger"
-VERSION = "0.0.18.0"
+VERSION = "0.0.19.0"
 
 LOGGER = logging.getLogger(__package__)
 
@@ -140,6 +140,9 @@ INTELLIGENT_STATUS_REACHED = "reached"
 INTELLIGENT_STATUS_AT_RISK = "at_risk"
 INTELLIGENT_STATUS_NOT_ACCEPTING = "not_accepting"
 INTELLIGENT_STATUS_NO_PRICE_DATA = "no_price_data"
+# Every connected car is skipped by the owner (0.0.19.0): nothing is planned until
+# a car is unplugged or its skip is turned off.
+INTELLIGENT_STATUS_SKIPPED = "skipped"
 INTELLIGENT_STATUSES = (
     INTELLIGENT_STATUS_DISABLED,
     INTELLIGENT_STATUS_OVERRIDDEN,
@@ -151,6 +154,7 @@ INTELLIGENT_STATUSES = (
     INTELLIGENT_STATUS_AT_RISK,
     INTELLIGENT_STATUS_NOT_ACCEPTING,
     INTELLIGENT_STATUS_NO_PRICE_DATA,
+    INTELLIGENT_STATUS_SKIPPED,
 )
 
 # Stable charge reasons (never change every cycle).
@@ -170,6 +174,11 @@ REASON_INTELLIGENT_CHARGING_COMPLETE = "intelligent_charging_complete"
 # The only connected car is on the outlet a "SmartEVSE N only" policy excludes
 # (the controller's existing reason for that policy, N = the selected outlet).
 REASON_ONLY_WAITING_FOR_SELECTED_EV = "{smartevse_key}_only_waiting_for_selected_ev"
+# Every connected car is skipped by the owner (0.0.19.0), in Intelligent charging and in
+# the other modes; with a "SmartEVSE N only" policy the selected car is.
+REASON_INTELLIGENT_SKIPPED = "intelligent_charging_skipped"
+REASON_CHARGING_SKIPPED = "connected_evs_skipped"
+REASON_ONLY_SELECTED_EV_SKIPPED = "{smartevse_key}_only_selected_ev_skipped"
 INTELLIGENT_ALLOWED_REASONS = frozenset({
     REASON_INTELLIGENT_CHARGING,
     REASON_INTELLIGENT_TOP_UP,

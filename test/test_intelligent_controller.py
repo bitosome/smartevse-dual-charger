@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 from zoneinfo import ZoneInfo
 
 from homeassistant.core import CoreState, HomeAssistant, State
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import frame
 from homeassistant.util import dt as dt_util
 
@@ -1420,6 +1421,156 @@ class ReviewRegressionTests(TzTestCase):
             data = await Harness(c).cycle(L(11, 10, 1))
         lookup.assert_called_with(c.hass, "test")
         self.assertEqual(data["intelligent"]["entities"], ids)
+
+
+class SkipChargingTests(TzTestCase):
+    """0.0.19.0: the owner skips one car until it is unplugged; the other car has the plan."""
+
+    def two_cars(self, **mutable):
+        c = make_controller(**{"intelligent_enabled": True, "smartevse_1_connected_ev": "vehicle_1",
+                               "smartevse_2_connected_ev": "vehicle_2", "smartevse_1_last_connected": True,
+                               "smartevse_2_last_connected": True,
+                               "smartevse_1_intelligent_plugged_at": L(11, 9, 20).isoformat(),
+                               "smartevse_2_intelligent_plugged_at": L(11, 9, 20).isoformat(), **mutable})
+        put(c.states, XC40_BATTERY, 53.0, at=L(11, 9, 20, 5), unit_of_measurement="%")
+        put(c.states, EX30_BATTERY, 40.0, at=L(11, 9, 20, 5), unit_of_measurement="%")
+        put(c.states, EX30_CONNECTION, "connected", at=L(11, 9, 20, 1))
+        return c, Harness(c, smartevse_1=status("smartevse_1"), smartevse_2=status("smartevse_2"))
+
+    async def test_a_skipped_car_is_not_planned_and_the_other_car_keeps_its_plan(self):
+        c, harness = self.two_cars()
+        both = await harness.cycle(L(11, 9, 20, 10))
+        self.assertTrue(both["intelligent"]["chargers"]["smartevse_2"]["blocks"])
+        self.assertFalse(both["smartevse_2_skip_charging"])
+        await c.async_set_skip_charging("smartevse_2", True)
+        data = await harness.cycle(L(11, 9, 20, 11))
+        self.assertTrue(data["smartevse_2_skip_charging"])
+        skipped = data["intelligent"]["chargers"]["smartevse_2"]
+        self.assertEqual((skipped["status"], skipped["skipped"], skipped["blocks"]), ("excluded", True, []))
+        self.assertIsNone(skipped["planned_kwh"])
+        self.assertIsNone(skipped["saving"])
+        kept = data["intelligent"]["chargers"]["smartevse_1"]
+        self.assertFalse(kept["skipped"])
+        self.assertTrue(kept["blocks"])
+        self.assertEqual(data["intelligent"]["order"], ["smartevse_1"])
+        # The totals are the XC40's alone.
+        self.assertAlmostEqual(data["intelligent"]["totals"]["energy_kwh"], kept["planned_kwh"], delta=0.1)
+        self.assertEqual(data["intelligent_status"], "planned")
+        # At its planned hour only the XC40 charges.
+        start = dt_util.parse_datetime(kept["blocks"][0]["start"])
+        data = await harness.cycle(start + timedelta(seconds=20))
+        self.assertEqual((data["charge_reason"], data["active_smartevse_raw"]), ("intelligent_charging", "smartevse_1"))
+
+    async def test_resuming_a_skipped_car_plans_it_again(self):
+        c, harness = self.two_cars(smartevse_2_skip_charging=True)
+        data = await harness.cycle(L(11, 9, 20, 10))
+        self.assertEqual(data["intelligent"]["chargers"]["smartevse_2"]["status"], "excluded")
+        await c.async_set_skip_charging("smartevse_2", False)
+        data = await harness.cycle(L(11, 9, 20, 11))
+        charger = data["intelligent"]["chargers"]["smartevse_2"]
+        self.assertFalse(charger["skipped"])
+        self.assertNotEqual(charger["status"], "excluded")
+        self.assertTrue(charger["blocks"])
+
+    async def test_every_car_skipped_reads_skipped_and_nothing_charges(self):
+        c, harness = self.two_cars(smartevse_1_skip_charging=True, smartevse_2_skip_charging=True)
+        data = await harness.cycle(L(11, 10, 1, 0, 20))
+        self.assertFalse(data["charge_allowed"])
+        self.assertEqual(data["charge_reason"], "intelligent_charging_skipped")
+        self.assertEqual(data["intelligent_status"], "skipped")
+        self.assertEqual(data["intelligent"]["totals"]["energy_kwh"], 0.0)
+
+    async def test_an_unplug_ends_the_skip(self):
+        c, harness = self.two_cars(smartevse_2_skip_charging=True)
+        await harness.cycle(L(11, 9, 20, 10))
+        # A blip of the charger's API is not an unplug: the skip stays.
+        harness.statuses["smartevse_2"] = status("smartevse_2", available=False)
+        data = await harness.cycle(L(11, 9, 20, 11))
+        self.assertTrue(data["smartevse_2_skip_charging"])
+        harness.statuses["smartevse_2"] = status("smartevse_2", connected=False)
+        data = await harness.cycle(L(11, 9, 20, 12))
+        self.assertFalse(data["smartevse_2_skip_charging"])
+        self.assertFalse(c._mutable["smartevse_2_skip_charging"])
+        # The next plug-in is planned again.
+        harness.statuses["smartevse_2"] = status("smartevse_2")
+        data = await harness.cycle(L(11, 9, 21))
+        self.assertFalse(data["smartevse_2_skip_charging"])
+
+    async def restarted(self, stored, **statuses):
+        """A new controller loaded from what the previous one saved (a Home Assistant restart)."""
+        c = make_controller()
+        c._store = SimpleNamespace(async_load=AsyncMock(return_value=deepcopy(stored)), async_save=AsyncMock())
+        c._cost_store = SimpleNamespace(async_load=AsyncMock(return_value=None), async_save=AsyncMock())
+        c._schedule_reminders = MagicMock(async_initialize=AsyncMock())
+        await c.async_initialize()
+        put(c.states, XC40_BATTERY, 53.0, at=L(11, 9, 20, 5), unit_of_measurement="%")
+        put(c.states, EX30_BATTERY, 40.0, at=L(11, 9, 20, 5), unit_of_measurement="%")
+        put(c.states, EX30_CONNECTION, "connected", at=L(11, 9, 20, 1))
+        return c, Harness(c, **statuses)
+
+    async def test_a_skip_survives_a_restart(self):
+        c, harness = self.two_cars()
+        await harness.cycle(L(11, 9, 20, 10))
+        await c.async_set_skip_charging("smartevse_2", True)
+        # Written to storage at once, not only at the next cycle.
+        stored = deepcopy(c._store.async_save.await_args.args[0])
+        self.assertIs(stored["smartevse_2_skip_charging"], True)
+        # Home Assistant restarts with both cars still plugged in.
+        c2, harness2 = await self.restarted(stored, smartevse_1=status("smartevse_1"), smartevse_2=status("smartevse_2"))
+        self.assertIs(c2._mutable["smartevse_2_skip_charging"], True)
+        data = await harness2.cycle(L(11, 9, 20, 30))
+        self.assertTrue(data["smartevse_2_skip_charging"])
+        skipped = data["intelligent"]["chargers"]["smartevse_2"]
+        self.assertEqual((skipped["status"], skipped["skipped"], skipped["blocks"]), ("excluded", True, []))
+        self.assertTrue(data["intelligent"]["chargers"]["smartevse_1"]["blocks"])
+        # The charger's API still busy right after the restart is not an unplug either.
+        c3, harness3 = await self.restarted(stored, smartevse_1=status("smartevse_1"),
+                                            smartevse_2=status("smartevse_2", available=False))
+        await harness3.cycle(L(11, 9, 20, 30))
+        harness3.statuses["smartevse_2"] = status("smartevse_2")
+        data = await harness3.cycle(L(11, 9, 20, 31))
+        self.assertTrue(data["smartevse_2_skip_charging"])
+        # Unplugged while Home Assistant was down: the first poll sees it and the skip ends.
+        c4, harness4 = await self.restarted(stored, smartevse_1=status("smartevse_1"),
+                                            smartevse_2=status("smartevse_2", connected=False))
+        data = await harness4.cycle(L(11, 9, 20, 30))
+        self.assertFalse(data["smartevse_2_skip_charging"])
+
+    async def test_a_stored_skip_that_is_not_true_is_no_skip(self):
+        c, harness = await self.restarted({"smartevse_1_skip_charging": "yes", "smartevse_2_skip_charging": 1})
+        self.assertIs(c._mutable["smartevse_1_skip_charging"], False)
+        self.assertIs(c._mutable["smartevse_2_skip_charging"], False)
+
+    async def test_only_a_connected_car_can_be_skipped(self):
+        c = make_controller(intelligent_enabled=True)
+        with self.assertRaises(HomeAssistantError):
+            await c.async_set_skip_charging("smartevse_1", True)
+        self.assertFalse(c._mutable["smartevse_1_skip_charging"])
+        await c.async_set_skip_charging("smartevse_1", False)  # turning it off is always allowed
+        with self.assertRaises(ValueError):
+            await c.async_set_skip_charging("smartevse_3", True)
+
+    async def test_the_schedule_and_force_charge_pass_a_skipped_car_over(self):
+        c, harness = self.two_cars(intelligent_enabled=False, schedule_enabled=True, smartevse_1_skip_charging=True)
+        put(c.states, "schedule.charge_schedule", "on")
+        data = await harness.cycle(L(11, 10, 1))
+        self.assertEqual((data["controller_state"], data["active_smartevse_raw"]), ("schedule", "smartevse_2"))
+        c._mutable["smartevse_2_skip_charging"] = True
+        data = await harness.cycle(L(11, 10, 1, 1))
+        # Blocked like a night with every car complete: no charger is active.
+        self.assertEqual((data["controller_state"], data["active_smartevse_raw"]), ("blocked", "none"))
+        self.assertEqual(data["charge_reason"], "connected_evs_skipped")
+        c._mutable.update(schedule_enabled=False, force_charge=True, smartevse_2_skip_charging=False)
+        data = await harness.cycle(L(11, 10, 1, 2))
+        self.assertEqual((data["controller_state"], data["active_smartevse_raw"]), ("force", "smartevse_2"))
+
+    async def test_a_skipped_selected_car_of_an_only_policy_says_so(self):
+        c, harness = self.two_cars(intelligent_enabled=False, schedule_enabled=True, charge_policy="smartevse_1_only",
+                                   smartevse_1_skip_charging=True)
+        put(c.states, "schedule.charge_schedule", "on")
+        data = await harness.cycle(L(11, 10, 1))
+        self.assertEqual((data["controller_state"], data["active_smartevse_raw"]), ("blocked", "none"))
+        self.assertEqual(data["charge_reason"], "smartevse_1_only_selected_ev_skipped")
 
 
 class SetupRefreshTests(unittest.IsolatedAsyncioTestCase):

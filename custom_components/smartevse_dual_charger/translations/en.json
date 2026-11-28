@@ -151,6 +151,12 @@
       },
       "intelligent_charge": {
         "name": "Intelligent charging"
+      },
+      "smartevse_1_skip_charging": {
+        "name": "SmartEVSE 1 skip charging"
+      },
+      "smartevse_2_skip_charging": {
+        "name": "SmartEVSE 2 skip charging"
       }
     },
     "number": {
@@ -274,7 +280,8 @@
           "reached": "Minimum charge reached",
           "at_risk": "Minimum at risk",
           "not_accepting": "Car not accepting charge",
-          "no_price_data": "No price data"
+          "no_price_data": "No price data",
+          "skipped": "Charging skipped"
         }
       },
       "intelligent_planned_cost": {

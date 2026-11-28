@@ -12,6 +12,7 @@ from urllib.parse import urljoin
 from aiohttp import ClientError
 from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
@@ -93,6 +94,8 @@ from .const import (
     REASON_INTELLIGENT_OUTLET_UNAVAILABLE,
     REASON_INTELLIGENT_TOP_UP,
     REASON_INTELLIGENT_WAITING,
+    REASON_CHARGING_SKIPPED,
+    REASON_ONLY_SELECTED_EV_SKIPPED,
     SCHEDULE_NOTIFICATION_ID,
     STORAGE_KEY,
     STORAGE_VERSION,
@@ -248,6 +251,9 @@ INTELLIGENT_SESSION_KEYS = frozenset({
 for _smartevse_key in ("smartevse_1", "smartevse_2"):
     for _name, _value in INTELLIGENT_OUTLET_DEFAULTS.items():
         MUTABLE_DEFAULTS[f"{_smartevse_key}_{_name}"] = _value
+    # Skip charging (0.0.19.0): the owner keeps the car on this charger from charging in
+    # every mode until it is unplugged (cleared on an observed unplug) or turned off.
+    MUTABLE_DEFAULTS[f"{_smartevse_key}_skip_charging"] = False
 
 MODE_NAME_TO_ID = {
     "Off": 0,
@@ -398,6 +404,9 @@ class SmartEVSEDualChargerController:
             changes_key = f"{smartevse_key}_recent_state_changes"
             if not isinstance(self._mutable.get(changes_key), list):
                 self._mutable[changes_key] = []
+            # A skip survives a restart (0.0.19.0): it ends only on an observed unplug or
+            # when it is turned off. Anything but a stored true is no skip.
+            self._mutable[f"{smartevse_key}_skip_charging"] = self._mutable.get(f"{smartevse_key}_skip_charging") is True
 
         try:
             self._mutable["charge_policy"] = ChargePolicy(self._mutable["charge_policy"]).value
@@ -641,6 +650,33 @@ class SmartEVSEDualChargerController:
                 self._mutable[f"{vehicle_key}_last_soc_at"] = None
             self._reset_charge_cycle(preserve_previous_active=True)
         await self._async_save_state()
+
+    async def async_set_skip_charging(self, smartevse_key: str, value: bool) -> None:
+        """Skip, or resume, charging the car on one charger (0.0.19.0).
+
+        A skipped car is not charged in any mode: Intelligent charging plans the other
+        car alone and the schedule and Force charge pass it over. The skip ends when
+        the car is unplugged or when it is turned off. Only a connected car can be
+        skipped (a skip without a car would wait for the next one unseen).
+        """
+        if smartevse_key not in ("smartevse_1", "smartevse_2"):
+            raise ValueError(f"Unknown SmartEVSE: {smartevse_key}")
+        value = bool(value)
+        key = f"{smartevse_key}_skip_charging"
+        if value and not self._mutable.get(f"{smartevse_key}_last_connected"):
+            raise HomeAssistantError(f"{smartevse_name(smartevse_key)} has no vehicle connected to skip")
+        changed = bool(self._mutable.get(key)) != value
+        self._mutable[key] = value
+        if changed:
+            # Nothing committed for this car holds the chargers any more, and the
+            # rotation starts again from the cars that may charge.
+            self._mutable[f"{smartevse_key}_intelligent_committed_until"] = None
+            self._reset_charge_cycle(preserve_previous_active=True)
+        await self._async_save_state()
+
+    def _skip_charging(self, smartevse_key: str) -> bool:
+        """The owner skipped the car on this charger until it is unplugged (0.0.19.0)."""
+        return bool(self._mutable.get(f"{smartevse_key}_skip_charging"))
 
     async def async_set_vehicle_ready_by(self, key: str, value: Any) -> None:
         """Set a ready-by time ("HH:MM" or datetime.time) for vehicle_1, vehicle_2 or other."""
@@ -937,6 +973,8 @@ class SmartEVSEDualChargerController:
         return {
             "charging_costs": charging_costs,
             "force_charge": bool(self._mutable["force_charge"]),
+            "smartevse_1_skip_charging": self._skip_charging("smartevse_1"),
+            "smartevse_2_skip_charging": self._skip_charging("smartevse_2"),
             "force_price": bool(self._mutable["force_price"]),
             "force_timer": bool(self._mutable["force_timer"]),
             "schedule_enabled": bool(self._mutable["schedule_enabled"]),
@@ -1300,6 +1338,8 @@ class SmartEVSEDualChargerController:
             elif not current_connected:
                 self._mutable[f"{smartevse_key}_last_plug_connected"] = None
                 self._set_connected_vehicle(smartevse_key, None)
+                # A skip lasts for one plug-in (0.0.19.0).
+                self._mutable[f"{smartevse_key}_skip_charging"] = False
 
             self._mutable[last_connected_key] = current_connected
 
@@ -1910,7 +1950,8 @@ class SmartEVSEDualChargerController:
                 done=done,
                 reached=reached,
                 not_accepting=not_accepting,
-                excluded=only is not None and smartevse_key != only,
+                excluded=(only is not None and smartevse_key != only) or self._skip_charging(smartevse_key),
+                skipped=self._skip_charging(smartevse_key),
                 priority=0 if smartevse_key == preferred else 1,
                 drawing=running,
                 identifying=self._intelligent_identifying(smartevse_key, car, now),
@@ -1996,6 +2037,7 @@ class SmartEVSEDualChargerController:
                         not_accepting=enabled and self._intelligent_not_accepting_active(smartevse_key, now),
                         identifying=enabled and self._intelligent_identifying(smartevse_key, car, now),
                         excluded=bool(plan_input.excluded) if plan_input is not None else False,
+                        skipped=bool(plan_input.skipped) if plan_input is not None else False,
                     )
                 active = active_smartevse if active_smartevse in {"smartevse_1", "smartevse_2"} else None
                 context = PayloadContext(
@@ -2399,7 +2441,8 @@ class SmartEVSEDualChargerController:
             smartevse_key for smartevse_key, status in statuses.items() if status.available and status.connected
         ]
         eligible_smartevse = [
-            smartevse_key for smartevse_key in connected_smartevse if not self._session_complete(smartevse_key)
+            smartevse_key for smartevse_key in connected_smartevse
+            if not self._session_complete(smartevse_key) and not self._skip_charging(smartevse_key)
         ]
 
         if not available_smartevse:
@@ -2417,6 +2460,8 @@ class SmartEVSEDualChargerController:
 
         if not eligible_smartevse:
             self._reset_charge_cycle()
+            if any(self._skip_charging(smartevse_key) for smartevse_key in connected_smartevse):
+                return "none", None, 0, REASON_CHARGING_SKIPPED
             return "none", None, 0, "all_connected_evs_complete"
 
         if len(eligible_smartevse) == 1:
@@ -2567,6 +2612,9 @@ class SmartEVSEDualChargerController:
         if not selected_status.connected:
             self._activate_smartevse(None, None)
             return "none", None, 0, f"{selected_smartevse}_only_waiting_for_selected_ev"
+        if self._skip_charging(selected_smartevse):
+            self._activate_smartevse(None, None)
+            return "none", None, 0, REASON_ONLY_SELECTED_EV_SKIPPED.format(smartevse_key=selected_smartevse)
         if self._session_complete(selected_smartevse):
             self._activate_smartevse(None, None)
             return "none", None, 0, f"{selected_smartevse}_only_selected_ev_already_complete"

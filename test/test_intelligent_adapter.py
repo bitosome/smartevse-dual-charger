@@ -402,8 +402,10 @@ class RegistryDerivationTests(TzMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entities["vehicle_2"], {"ready_by": "time.vehicle_2_ready_by",
                                                  "minimum_charge": "number.vehicle_2_minimum_charge"})
         self.assertEqual(entities["next_charge"], "sensor.intelligent_next_charge")
-        self.assertEqual(len(seen), 10)
-        self.assertEqual(len(set(key for _, key in seen)), 10)
+        self.assertEqual(entities["skip_charging"], {"smartevse_1": "switch.smartevse_1_skip_charging",
+                                                     "smartevse_2": "switch.smartevse_2_skip_charging"})
+        self.assertEqual(len(seen), 12)
+        self.assertEqual(len(set(key for _, key in seen)), 12)
 
 
 class FactsTests(TzMixin, unittest.IsolatedAsyncioTestCase):
@@ -804,7 +806,7 @@ EXPECTED_CHARGER_KEYS = {
     "vehicle", "vehicle_name", "settings_key", "soc", "soc_source", "minimum", "target", "car_limit",
     "limited_by_car", "ready_by", "deadline", "status", "feasible", "estimated", "projected_soc", "need_kwh",
     "blocks", "next_start", "session_cost", "saving", "includes_forecast", "partial", "overrun",
-    "not_accepting", "car_timer", "queue_after", "top_up", "top_up_cost", "extra_soc", "extra_waits_until",
+    "not_accepting", "car_timer", "queue_after", "skipped", "top_up", "top_up_cost", "extra_soc", "extra_waits_until",
     "extra_done", "planned_kwh", "planned_cost", "extra_price_limit",
 }
 EXPECTED_VEHICLE_KEYS = {"name", "ready_by", "minimum", "suggested_ready_by", "usually_leaves",
@@ -812,7 +814,7 @@ EXPECTED_VEHICLE_KEYS = {"name", "ready_by", "minimum", "suggested_ready_by", "u
 EXPECTED_SLOT_KEYS = {"start", "end", "price", "kind", "smartevse_1_minutes", "smartevse_2_minutes", "expected_kw"}
 EXPECTED_SESSION_KEYS = {"baseline_kind", "ledger_id", "outlet", "vehicle_name", "closed", "energy_kwh", "cost", "baseline_cost",
                          "saving", "mixed", "partial"}
-EXPECTED_ENTITY_KEYS = {"intelligent_charge", "vehicle_1",
+EXPECTED_ENTITY_KEYS = {"intelligent_charge", "skip_charging", "vehicle_1",
                         "vehicle_2", "other", "status", "planned_cost", "planned_saving", "next_charge"}
 
 
