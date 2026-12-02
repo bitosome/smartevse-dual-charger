@@ -2,7 +2,7 @@
 
 Home Assistant custom integration for two standalone SmartEVSE chargers sharing one feeder.
 
-Version: `0.0.19.0`
+Version: `0.0.20.0`
 
 This project is for the setup where Home Assistant decides which charger may run, while each SmartEVSE still does its own feeder protection in built-in `Smart` mode.
 
@@ -893,8 +893,17 @@ household with a night schedule ever charged, so the figures were flattering.
   + remaining planned cost). For a car with nothing left to plan it is the window's
   realised (provisional) saving, the same figure History shows.
 - The saving is unknown when part of it depends on forecast prices, unknown prices or
-  a partial charging record. Savings smaller than €0.10 are published but the card hides
-  them.
+  a partial charging record. Each charger's entry then says why in `saving_unknown`
+  (0.0.20.0): `incomplete`, `mixed`, `forecast`, `prices` or `no_comparison`; the card
+  shows "Not known" with the reason instead of leaving the figure out.
+- **Partial** is one rule for a charge and for its window (0.0.20.0): more than 120 s not
+  observed, or energy without a price. The issues of a charge stay as its reasons.
+- **Charger dropouts** (0.0.20.0): the shared EV meter goes on measuring while a charger
+  is off the API. A dropout no longer than the hand-off hold (twice the update interval,
+  at least 60 s), after which every charger is back in the charging state it had before
+  it, is metered as observed energy (`bridged_seconds` on the session cost sensor). A
+  longer dropout, one after which a charger changed state, or one held over a restart is
+  not observed time, as before.
 - **Realised saving**: when the deadline passes or the car is unplugged, the window is
   closed and the saving is recomputed from the charging-history record (measured energy
   and cost) against the same baseline. A window in which Force charge or another mode

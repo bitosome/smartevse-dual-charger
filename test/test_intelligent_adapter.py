@@ -805,7 +805,7 @@ EXPECTED_TOP_KEYS = {
 EXPECTED_CHARGER_KEYS = {
     "vehicle", "vehicle_name", "settings_key", "soc", "soc_source", "minimum", "target", "car_limit",
     "limited_by_car", "ready_by", "deadline", "status", "feasible", "estimated", "projected_soc", "need_kwh",
-    "blocks", "next_start", "session_cost", "saving", "includes_forecast", "partial", "overrun",
+    "blocks", "next_start", "session_cost", "saving", "saving_unknown", "includes_forecast", "partial", "overrun",
     "not_accepting", "car_timer", "queue_after", "skipped", "top_up", "top_up_cost", "extra_soc", "extra_waits_until",
     "extra_done", "planned_kwh", "planned_cost", "extra_price_limit",
 }
@@ -1085,6 +1085,25 @@ class PayloadTests(TzMixin, unittest.IsolatedAsyncioTestCase):
         for key in ("session_cost", "saving"):
             self.assertEqual(after["chargers"]["smartevse_1"][key], before["chargers"]["smartevse_1"][key], key)
         self.assertEqual(after["totals"]["cost"], before["totals"]["cost"])
+
+    def test_a_withheld_saving_says_why(self):
+        # 0.0.20.0, owner 2026-12-02: the EX30's saving went missing with no reason given.
+        self.adapter.model.realised_sessions = MagicMock(return_value=[self.window_row(
+            energy_kwh=10.0, cost=2.5, intelligent_kwh=10.0, intelligent_cost=2.5)])
+        _, (base, _) = self.cycle(L(11, 9, 22))
+        charger = base["chargers"]["smartevse_1"]
+        self.assertIsNotNone(charger["saving"])
+        self.assertIsNone(charger["saving_unknown"])
+        for flags, reason in (({"partial": True}, "incomplete"), ({"mixed": True}, "mixed"),
+                              ({"partial": True, "mixed": True}, "incomplete")):
+            with self.subTest(reason=reason):
+                self.adapter.model.realised_sessions = MagicMock(return_value=[self.window_row(
+                    energy_kwh=10.0, cost=2.5, intelligent_kwh=10.0, intelligent_cost=2.5, **flags)])
+                self.adapter._display_key = None
+                _, (payload, flat) = self.cycle(L(11, 9, 22, 0, 10))
+                charger = payload["chargers"]["smartevse_1"]
+                self.assertEqual((charger["saving"], charger["saving_unknown"]), (None, reason))
+                self.assertIsNone(flat["intelligent_planned_saving"])
 
     def test_reached_car_shows_the_realised_saving_of_its_window(self):
         # Review round 3: a car with nothing left to plan showed a planned saving that

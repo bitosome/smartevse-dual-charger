@@ -106,6 +106,12 @@ READY_BY_EDIT_KEEP = timedelta(hours=2)  # §6.2
 LOG_INTERVAL = timedelta(minutes=10)  # rate limit for repeated exception logs
 MAX_PAYLOAD_SLOTS = 36
 MAX_PAYLOAD_SESSIONS = 10
+# Why a car's saving is not published (charger entry "saving_unknown", 0.0.20.0).
+SAVING_UNKNOWN_INCOMPLETE = "incomplete"
+SAVING_UNKNOWN_MIXED = "mixed"
+SAVING_UNKNOWN_FORECAST = "forecast"
+SAVING_UNKNOWN_PRICES = "prices"
+SAVING_UNKNOWN_NO_COMPARISON = "no_comparison"
 MIN_SESSION_WINDOW_KWH = 0.01  # a realised window (or a session's cost) needs at least this energy
 # §8.11 SoC-response cross-check.
 CROSS_CHECK_MIN_KW = 5.0
@@ -1766,6 +1772,13 @@ class IntelligentCharging:
             "next_start": blocks[0]["start"] if blocks else None,
             "session_cost": session_cost,
             "saving": None if hide_money or saving is None else saving.get("saving"),
+            # Why "saving" is None although the car has charged or has a plan (0.0.20.0):
+            # "incomplete" (more than two minutes not observed, or energy without a
+            # price: the same rule as a "partial" charge), "mixed" (another mode charged
+            # in this window), "forecast", "prices" (hours without a price) or
+            # "no_comparison" (Charge with schedule cannot be priced). None otherwise.
+            "saving_unknown": (None if hide_money or saving is None or saving.get("saving") is not None
+                               else saving.get("saving_unknown")),
             "includes_forecast": bool(car.includes_forecast) if car is not None else False,
             "partial": bool(car.partial) if car is not None else False,
             "overrun": bool(item.overrun),
@@ -1872,7 +1885,8 @@ class IntelligentCharging:
                     # ready-by keeps its own plug-in time.
                     plugged = max(plugged, item.deadline - cm.REALISED_BASELINE_LOOKBACK)
             plugged = min(plugged, now)
-            result[outlet] = {"session_cost": session_cost, "saving": None, "delivered": delivered,
+            result[outlet] = {"session_cost": session_cost, "saving": None, "saving_unknown": None,
+                              "delivered": delivered,
                               "cost_so_far": intelligent_so_far, "window": window, "planned": planned,
                               "planned_cost": None if car.cost is None or car.partial else money(remaining)}
             sessions.append(cp.BaselineSession(outlet=outlet, plugged_at=plugged,
@@ -1890,6 +1904,9 @@ class IntelligentCharging:
             baseline = self._baseline_costs(sessions, prices, powers)
         except Exception:  # noqa: BLE001 - a baseline failure only hides the saving
             self._log_exception("baseline", "Unable to compute the Intelligent planned saving", now)
+            for entry in result.values():
+                if entry["session_cost"] is not None:
+                    entry["saving_unknown"] = SAVING_UNKNOWN_NO_COMPARISON
             return result
         for outlet, entry in result.items():
             car = plan.car(outlet)
@@ -1899,10 +1916,17 @@ class IntelligentCharging:
                 # realised saving is the figure, the same one History shows.
                 entry["saving"] = money(window.get("saving"))
                 continue
+            if entry["session_cost"] is None:
+                continue  # nothing charged and nothing planned: nothing to compare
+            # Why there is no saving (0.0.20.0), so a figure is never just left out.
             cost = baseline.get(outlet)
-            if (cost is None or car.cost is None or entry["session_cost"] is None
-                    or car.partial or car.includes_forecast
-                    or window.get("mixed") or window.get("partial")):
+            reason = (SAVING_UNKNOWN_INCOMPLETE if window.get("partial")
+                      else SAVING_UNKNOWN_MIXED if window.get("mixed")
+                      else SAVING_UNKNOWN_FORECAST if car.includes_forecast
+                      else SAVING_UNKNOWN_PRICES if car.partial or car.cost is None
+                      else SAVING_UNKNOWN_NO_COMPARISON if cost is None else None)
+            if reason is not None:
+                entry["saving_unknown"] = reason
                 continue
             entry["saving"] = money(cost - (entry["cost_so_far"] + car.cost + (car.top_up_cost or 0.0)))
         return result

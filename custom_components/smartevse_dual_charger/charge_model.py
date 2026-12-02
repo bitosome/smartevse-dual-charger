@@ -259,6 +259,9 @@ def _unit_start(value: datetime) -> datetime:
 
 
 _TIME_RANGE = (datetime(2020, 1, 1, tzinfo=UTC), datetime(2100, 1, 1, tzinfo=UTC))
+# The partial rule of the cost ledger (charging_cost.is_partial; this module is loaded
+# by path and cannot import it). A test keeps the two equal, so a charge reads "partial
+# estimate" exactly when its saving is withheld.
 REALISED_MAX_UNOBSERVED_S = 120.0
 SHARED_OVERLAP_TOLERANCE_S = 10.0
 MIXED_TOLERANCE_KWH = 0.05

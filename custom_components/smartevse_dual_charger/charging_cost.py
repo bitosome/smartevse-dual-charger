@@ -13,6 +13,18 @@ from uuid import uuid4
 
 KEYS = ("smartevse_1", "smartevse_2")
 MAX_GAP_SECONDS = 120
+# A charger that drops off the API for a moment (0.0.20.0): the shared EV meter goes on
+# measuring, so a dropout no longer than this, after which every charger is back in the
+# charging state it had before it, is metered as if the charger had answered. The
+# controller passes its own hand-off hold (the time after which it plans without the
+# charger), so the plan and the ledger call the same dropout short.
+BRIDGE_MAX_SECONDS = 60.0
+# One rule for an incomplete charge (0.0.20.0), shared with the realised windows of
+# charge_model (REALISED_MAX_UNOBSERVED_S, UNPRICED_TOLERANCE_KWH; a test keeps them
+# equal): more than two minutes not observed, or energy without a price. "Charged …
+# partial estimate" and a withheld saving then follow the same fact.
+PARTIAL_MAX_UNOBSERVED_S = 120.0
+PARTIAL_UNPRICED_KWH = 1e-6
 HISTORY_LIMIT = 100  # Per outlet, including the current session.
 _STATUSES = {"charging", "paused", "complete", "finished", "unavailable"}
 # The parts of a charge (0.0.14.0): what made the charger charge while the energy was metered.
@@ -31,6 +43,12 @@ _CURRENCIES = {"EUR", "USD", "GBP", "SEK", "NOK", "DKK"}
 def _valid_number(value, *, nonnegative=False):
     return (type(value) in (int, float) and math.isfinite(value)
             and (not nonnegative or value >= 0))
+
+
+def is_partial(unobserved_seconds, unpriced_kwh) -> bool:
+    """Whether a charge, or a window of one, has gaps too large to stand behind."""
+    return (float(unpriced_kwh or 0.0) > PARTIAL_UNPRICED_KWH
+            or float(unobserved_seconds or 0.0) > PARTIAL_MAX_UNOBSERVED_S)
 
 
 def _valid_time(value):
@@ -80,6 +98,27 @@ def _validate_stored(data):
         if (key not in KEYS or not isinstance(ident, str) or ident not in records
                 or records[ident]["charger"] != key or records[ident]["status"] == "finished"):
             raise ValueError("Invalid active charging session; do not overwrite")
+    bridge = data.get("bridge")
+    if bridge is not None:
+        valid = (isinstance(bridge, dict)
+                 and isinstance(bridge.get("sessions"), list)
+                 and all(isinstance(ident, str) and ident in records for ident in bridge["sessions"])
+                 and type(bridge.get("exclusive")) is bool
+                 and isinstance(bridge.get("intervals"), list)
+                 and all(isinstance(item, dict)
+                         and _valid_time(item.get("start")) and _valid_time(item.get("end"))
+                         and _valid_number(item.get("seconds"), nonnegative=True)
+                         and (item.get("power_kw") is None or _valid_number(item["power_kw"], nonnegative=True))
+                         and (item.get("price") is None or _valid_number(item["price"]))
+                         and (item.get("currency") is None or item["currency"] in _CURRENCIES)
+                         and (item.get("kind") is None or isinstance(item["kind"], str))
+                         and (item.get("charging") is None or isinstance(item["charging"], list)
+                              and all(isinstance(ident, str) and ident in records for ident in item["charging"]))
+                         and isinstance(item.get("sessions"), list)
+                         and all(isinstance(ident, str) and ident in records for ident in item["sessions"])
+                         for item in bridge["intervals"]))
+        if not valid:
+            raise ValueError("Invalid charger dropout checkpoint; do not overwrite")
     sample = data.get("sample")
     if sample is None:
         return
@@ -203,51 +242,103 @@ class ChargingLedger:
             first["cost"] = (None if first.get("cost") is None or second.get("cost") is None
                              else float(first["cost"]) + float(second["cost"]))
 
+    def _book(self, records, seconds, start: str, end: str, *, exclusive: bool,
+              power: float | None, price: float | None, currency: str | None, kind: str | None):
+        """Meter one observed interval to the sessions that charged in it."""
+        for record in records:
+            if len(records) != 1 or not exclusive:
+                record["unobserved_seconds"] += seconds
+                self._issue(record, "shared_meter_ambiguous")
+            elif power is None:
+                record["unobserved_seconds"] += seconds
+                self._issue(record, "power_unavailable")
+            else:
+                energy = power * seconds / 3600
+                record["energy_kwh"] += energy
+                cost = None
+                if price is None or currency is None:
+                    record["unpriced_kwh"] += energy
+                    if energy: self._issue(record, "price_unavailable")
+                elif record["currency"] not in (None, currency):
+                    record["unpriced_kwh"] += energy
+                    if energy: self._issue(record, "currency_changed")
+                else:
+                    record["currency"] = currency
+                    cost = energy * price
+                    record["cost"] += cost
+                    record["priced_kwh"] += energy
+                self._part(record, kind, start, end, energy, cost)
+
+    def _flush_bridge(self):
+        """A held dropout that cannot be metered (too long, a charger came back in another
+        state, or Home Assistant restarted): its time is not observed, as before 0.0.20.0."""
+        bridge = self.data.pop("bridge", None)
+        if not bridge:
+            return
+        for item in bridge["intervals"]:
+            for ident in item["sessions"]:
+                if (record := self._record(ident)) is not None:
+                    record["unobserved_seconds"] += item["seconds"]
+                    self._issue(record, "charger_unavailable")
+
+    def _close_bridge(self):
+        """A short dropout after which every charger is back in the state it had before it:
+        the sessions that charged before it charged through it, and the meter measured it."""
+        bridge = self.data.pop("bridge", None)
+        if not bridge:
+            return
+        records = [r for ident in bridge["sessions"] if (r := self._record(ident))]
+        for item in bridge["intervals"]:
+            self._book(records, item["seconds"], item["start"], item["end"],
+                       exclusive=bridge["exclusive"], power=item["power_kw"],
+                       price=item["price"], currency=item["currency"], kind=item.get("kind"))
+            for record in records:
+                record["bridged_seconds"] = round(float(record.get("bridged_seconds") or 0.0) + item["seconds"], 3)
+
     def observe(self, now: datetime, statuses: dict, power: float | None,
                 price: float | None, currency: str | None, sources: list[str],
-                kind: str | None = None):
+                kind: str | None = None, bridge_seconds: float = BRIDGE_MAX_SECONDS):
         """Close the preceding measured interval, then retain the new sample.
 
         ``kind`` says what made the charger charge in the interval that is closed now
         (one of PART_KINDS); the energy is added to that part of the session.
+        ``bridge_seconds`` is the longest charger dropout that is metered once the
+        chargers answer again in the state they had before it (see BRIDGE_MAX_SECONDS).
         """
         timestamp = now.isoformat()
         previous = self.data.get("sample")
         gap = self.restored
+        if self.restored:
+            self._flush_bridge()
         if previous:
             seconds = (now - datetime.fromisoformat(previous["at"])).total_seconds()
             records = [r for ident in previous["sessions"] if (r := self._record(ident))]
             if seconds > 0:
                 gap = self.restored or seconds > MAX_GAP_SECONDS or previous.get("sources") != sources
-                for record in records:
-                    if gap:
+                if gap:
+                    self._flush_bridge()
+                bridge = self.data.get("bridge")
+                if gap:
+                    for record in records:
                         record["unobserved_seconds"] += seconds
                         self._issue(record, "restart_or_telemetry_gap")
-                    elif not all(previous["available"].values()):
+                elif bridge is not None and not all(previous["available"].values()):
+                    # A charger is off the API: held until it answers (see _close_bridge).
+                    bridge["intervals"].append({
+                        "start": previous["at"], "end": timestamp, "seconds": seconds,
+                        "power_kw": previous["power_kw"], "price": previous["price"],
+                        "currency": previous["currency"], "kind": kind,
+                        "sessions": list(previous["sessions"]),
+                        # Seen charging on a charger that answered (status set by that sample).
+                        "charging": [r["id"] for r in records if r["status"] == "charging"]})
+                elif not all(previous["available"].values()):
+                    for record in records:
                         record["unobserved_seconds"] += seconds
                         self._issue(record, "charger_unavailable")
-                    elif len(records) != 1 or not previous["exclusive"]:
-                        record["unobserved_seconds"] += seconds
-                        self._issue(record, "shared_meter_ambiguous")
-                    elif previous["power_kw"] is None:
-                        record["unobserved_seconds"] += seconds
-                        self._issue(record, "power_unavailable")
-                    else:
-                        energy = previous["power_kw"] * seconds / 3600
-                        record["energy_kwh"] += energy
-                        cost = None
-                        if previous["price"] is None or previous["currency"] is None:
-                            record["unpriced_kwh"] += energy
-                            if energy: self._issue(record, "price_unavailable")
-                        elif record["currency"] not in (None, previous["currency"]):
-                            record["unpriced_kwh"] += energy
-                            if energy: self._issue(record, "currency_changed")
-                        else:
-                            record["currency"] = previous["currency"]
-                            cost = energy * previous["price"]
-                            record["cost"] += cost
-                            record["priced_kwh"] += energy
-                        self._part(record, kind, previous["at"], timestamp, energy, cost)
+                else:
+                    self._book(records, seconds, previous["at"], timestamp,
+                               exclusive=previous["exclusive"], power=previous["power_kw"],
+                               price=previous["price"], currency=previous["currency"], kind=kind)
                 if not records and gap:
                     # Keep uncertainty on any retained paused session too.
                     for ident in self.data["active"].values():
@@ -293,8 +384,29 @@ class ChargingLedger:
                     record["ended_at"] = timestamp
             if record and status.get("vehicle") not in (None, "unknown"):
                 record["vehicle"] = status["vehicle"]
+        available = all(s["available"] for s in statuses.values())
+        bridge = self.data.get("bridge")
+        if bridge is not None:
+            held = sum(item["seconds"] for item in bridge["intervals"])
+            if held > bridge_seconds:
+                self._flush_bridge()
+            elif available:
+                # Back: the same sessions charge as before the dropout, and no other charged
+                # on a charger that answered during it; otherwise it is not metered.
+                anchor = set(bridge["sessions"])
+                if set(charging) == anchor and all(
+                        set(item.get("charging") or ()) <= anchor for item in bridge["intervals"]):
+                    self._close_bridge()
+                else:
+                    self._flush_bridge()
+        elif (not available and previous is not None and not gap
+              and all(previous["available"].values())):
+            # A charger has just dropped off the API: what the meter measures from here is
+            # held, with the sessions that were charging, until the charger answers.
+            self.data["bridge"] = {"sessions": list(previous["sessions"]),
+                                   "exclusive": bool(previous["exclusive"]), "intervals": []}
         self.data["sample"] = {"at": timestamp, "sessions": charging,
-            "exclusive": len(charging) == 1 and all(s["available"] for s in statuses.values()),
+            "exclusive": len(charging) == 1 and available,
             "available": {k:s["available"] for k,s in statuses.items()},
             "power_kw": power, "price": price, "currency": currency, "sources": sources}
         keep = {r["id"] for key in KEYS for r in [r for r in self.data["records"] if r["charger"] == key][-HISTORY_LIMIT:]}
@@ -308,7 +420,9 @@ class ChargingLedger:
             for r in records:
                 for name in ["cost", "energy_kwh", "priced_kwh", "unpriced_kwh"]:
                     r[name] = round(r[name], 6)
-                r["partial"] = bool(r["issues"])
+                # One rule with the realised windows (is_partial); the issues stay as
+                # the reasons. Before 0.0.20.0 any issue at all made a charge partial.
+                r["partial"] = is_partial(r["unobserved_seconds"], r["unpriced_kwh"])
                 # Sessions recorded before 0.0.14.0 have no parts: an empty list.
                 parts = r.get("parts") if isinstance(r.get("parts"), list) else []
                 r["parts"] = [

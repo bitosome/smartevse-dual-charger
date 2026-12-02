@@ -113,8 +113,109 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.record()['energy_kwh'],.12)
         self.assertIn('charger_unavailable',self.record()['issues'])
     def test_other_outlet_offline_prevents_shared_meter_assignment(self):
+        # Beyond the dropout hold (60 s) the other outlet may be charging too: from then on
+        # nothing is metered, and the charge is partial once more than 120 s are missing.
         self.start();self.states['smartevse_2']['available']=False;self.observe();self.observe(60)
-        self.assertEqual(self.record()['cost'],0);self.assertTrue(self.record()['partial'])
+        self.assertEqual((self.record()['cost'],self.record()['unobserved_seconds']),(0,0))  # held
+        self.observe(60)
+        self.assertEqual((self.record()['cost'],self.record()['unobserved_seconds']),(0,120))
+        self.assertFalse(self.record()['partial'])
+        self.observe(60)
+        self.assertEqual(self.record()['unobserved_seconds'],180);self.assertTrue(self.record()['partial'])
+    # 0.0.20.0, owner 2026-12-02: SmartEVSE 2 dropped off the API 30 times in one night for
+    # about 10 s each. Every dropout made both charges miss time, the EX30's saving was
+    # withheld from 02:28 on, and "partial estimate" showed for the XC40 whose saving was
+    # shown. The meter measured all of it.
+    def drop(self,key,seconds=10,after=None):
+        self.states[key]['available']=False;self.observe(10)
+        for _ in range(int(seconds//10)-1): self.observe(10)
+        self.states[key]['available']=True
+        if after is not None: self.states[key].update(after)
+        self.observe(10)
+    def test_short_dropout_of_the_charging_outlet_is_metered(self):
+        self.start();self.observe(10)
+        self.drop('smartevse_1',20)
+        record=self.record()
+        # 10 s, the 10 s up to the sample that found it off the API, and 20 s held.
+        self.assertAlmostEqual(record['energy_kwh'],7.2*40/3600,places=6)
+        self.assertAlmostEqual(record['cost'],7.2*40/3600*.2,places=6)
+        self.assertEqual((record['unobserved_seconds'],record['bridged_seconds']),(0,20))
+        self.assertNotIn('charger_unavailable',record['issues']);self.assertFalse(record['partial'])
+        self.assertNotIn('bridge',self.ledger.data)
+    def test_a_night_of_short_dropouts_leaves_both_charges_whole(self):
+        self.states['smartevse_2'].update(connected=True)
+        self.start()
+        for _ in range(30):
+            self.drop('smartevse_2');self.observe(60)
+        self.states['smartevse_1']['charging']=False;self.states['smartevse_2']['charging']=True;self.observe(10)
+        for _ in range(30):
+            self.drop('smartevse_2');self.observe(60)
+        for key in m.KEYS:
+            record=self.record(key)
+            self.assertEqual(record['unobserved_seconds'],0,key);self.assertFalse(record['partial'],key)
+        # The XC40 charged through the EX30's dropouts and gets that energy.
+        self.assertAlmostEqual(self.record()['energy_kwh'],7.2*(30*80+10)/3600,places=6)
+        self.assertAlmostEqual(self.record('smartevse_2')['energy_kwh'],7.2*(30*80)/3600,places=6)
+    def test_dropout_after_which_a_charger_changed_state_is_not_metered(self):
+        self.start();self.observe(10)
+        self.drop('smartevse_1',20,after={'charging':False})
+        record=self.record()
+        self.assertAlmostEqual(record['energy_kwh'],7.2*20/3600,places=6)
+        self.assertEqual(record['unobserved_seconds'],20);self.assertIn('charger_unavailable',record['issues'])
+        # The other way round: a charge that started while the charger was off the API.
+        self.setUp();self.states['smartevse_1'].update(connected=True);self.observe(10)
+        self.drop('smartevse_1',20,after={'charging':True})
+        self.assertEqual(self.record()['energy_kwh'],0)
+    def test_dropout_during_which_the_other_charger_charged_is_not_metered(self):
+        # The XC40 charges on its own for a moment while the EX30's charger is off the API:
+        # the meter's energy in the dropout is not the EX30's alone.
+        self.states['smartevse_1'].update(connected=True)
+        self.start('smartevse_2');self.observe(10)
+        self.states['smartevse_2']['available']=False;self.observe(10)
+        self.states['smartevse_1']['charging']=True;self.observe(10)
+        self.states['smartevse_1']['charging']=False;self.observe(10)
+        self.states['smartevse_2']['available']=True;self.observe(10)
+        record=self.record('smartevse_2')
+        self.assertAlmostEqual(record['energy_kwh'],7.2*20/3600,places=6)
+        self.assertEqual(record['unobserved_seconds'],30);self.assertIn('charger_unavailable',record['issues'])
+    def test_dropout_longer_than_the_hold_is_not_metered(self):
+        self.start();self.observe(10)
+        self.drop('smartevse_1',70)
+        record=self.record()
+        self.assertAlmostEqual(record['energy_kwh'],7.2*20/3600,places=6)
+        self.assertEqual(record['unobserved_seconds'],70)
+        # A controller with a longer refresh holds longer.
+        self.setUp();self.start();self.observe(10)
+        self.states['smartevse_1']['available']=False
+        for _ in range(7):
+            self.now+=timedelta(seconds=10)
+            self.ledger.observe(self.now,self.states,7.2,.2,'EUR',self.sources,bridge_seconds=90)
+        self.states['smartevse_1']['available']=True
+        self.now+=timedelta(seconds=10);self.ledger.observe(self.now,self.states,7.2,.2,'EUR',self.sources,bridge_seconds=90)
+        self.assertEqual(self.record()['unobserved_seconds'],0)
+    def test_dropout_held_over_a_restart_is_not_metered(self):
+        self.start();self.observe(10)
+        self.states['smartevse_1']['available']=False;self.observe(10);self.observe(10)
+        stored=json.loads(json.dumps(self.ledger.data))
+        self.assertEqual(len(stored['bridge']['intervals']),1)
+        self.ledger=m.ChargingLedger(stored)
+        self.states['smartevse_1']['available']=True;self.observe(10)
+        record=self.record()
+        self.assertEqual(record['unobserved_seconds'],20)
+        self.assertIn('charger_unavailable',record['issues']);self.assertIn('restart_or_telemetry_gap',record['issues'])
+        # A damaged held dropout is rejected like any damaged checkpoint.
+        for damage in ({'sessions':['missing']},{'exclusive':'yes'},{'intervals':[{'start':'x'}]}):
+            with self.subTest(damage=damage):
+                broken=deepcopy(stored);broken['bridge'].update(damage)
+                with self.assertRaises(ValueError): m.ChargingLedger(broken)
+    def test_partial_rule_is_the_one_of_the_realised_windows(self):
+        spec=importlib.util.spec_from_file_location('charge_model_rule',Path(__file__).parents[1]/'custom_components/smartevse_dual_charger/charge_model.py')
+        model=importlib.util.module_from_spec(spec);spec.loader.exec_module(model)
+        self.assertEqual(m.PARTIAL_MAX_UNOBSERVED_S,model.REALISED_MAX_UNOBSERVED_S)
+        self.assertEqual(m.PARTIAL_UNPRICED_KWH,model.UNPRICED_TOLERANCE_KWH)
+        for unobserved,unpriced in ((0,0),(120,0),(121,0),(0,1e-6),(0,1e-5)):
+            window={'unobserved_seconds':unobserved,'unpriced_kwh':unpriced}
+            self.assertEqual(m.is_partial(unobserved,unpriced),model.ChargeModel._window_partial(window))
     def test_restart_retains_cost_without_charging_unobserved_time(self):
         self.start();self.observe(60);ident=self.record()['id']
         self.ledger=m.ChargingLedger(json.loads(json.dumps(self.ledger.data)))

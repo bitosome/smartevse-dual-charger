@@ -350,7 +350,9 @@ class ChargingCostSensor(SmartEVSEDualChargerEntity, SensorEntity):
         return {"estimated": True, "session_id": r["id"], "started_at": r["started_at"],
                 "ended_at": r["ended_at"], "energy_kwh": r["energy_kwh"],
                 "partial": r["partial"], "unpriced_kwh": r["unpriced_kwh"],
-                "unobserved_seconds": r["unobserved_seconds"], "issues": r["issues"]} if r else {"estimated": True}
+                "unobserved_seconds": r["unobserved_seconds"],
+                # Charger dropouts metered from the EV meter (0.0.20.0).
+                "bridged_seconds": r.get("bridged_seconds", 0.0), "issues": r["issues"]} if r else {"estimated": True}
 
 
 class IntelligentSensor(SmartEVSEDualChargerEntity, SensorEntity):

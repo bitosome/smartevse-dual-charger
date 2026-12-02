@@ -2278,7 +2278,7 @@ class SmartEVSEDualChargerController:
         since = self._parse_datetime(self._mutable.get(f"{smartevse_key}_unavailable_since"))
         if since is None:
             return False
-        hold = max(2 * self.get_update_interval(), HANDOFF_UNAVAILABLE_MIN_SECONDS)
+        hold = self._unavailable_hold_seconds()
         return (now - since).total_seconds() >= hold
 
     def _status_blocks_completion_detection(
@@ -2731,7 +2731,7 @@ class SmartEVSEDualChargerController:
                     self._mutable["handoff_settle_from"] = key
                     self._mutable["handoff_settle_since"] = now.isoformat()
                     settle_since = now
-                hold_seconds = max(2 * self.get_update_interval(), HANDOFF_UNAVAILABLE_MIN_SECONDS)
+                hold_seconds = self._unavailable_hold_seconds()
                 return (now - settle_since).total_seconds() < hold_seconds
 
         if not settling or self._mode_may_draw(observed_mode):
@@ -2814,7 +2814,9 @@ class SmartEVSEDualChargerController:
                 "charging": s.state == "Charging", "complete": self._session_complete(s.key),
                 "vehicle": self._connected_ev_label(s.key),
             } for s in statuses}, power, price, currency, [power_id, price_id],
-                kind=getattr(self, "_charge_part_kind", None))
+                kind=getattr(self, "_charge_part_kind", None),
+                # The same hold after which the plan leaves an unreachable charger out.
+                bridge_seconds=self._unavailable_hold_seconds())
             await self._cost_store.async_save(self._cost_ledger.data)
             self._cost_error = None
         except Exception:
@@ -3111,6 +3113,11 @@ class SmartEVSEDualChargerController:
     def _state_on(self, entity_id: str | None) -> bool:
         """Return whether the entity is on."""
         return self._state_str(entity_id) == "on"
+
+    def _unavailable_hold_seconds(self) -> int:
+        """How long a charger may be off the API before it counts as gone: the hand-off
+        hold, the plan leaving it out, and the longest dropout the cost ledger meters."""
+        return max(2 * self.get_update_interval(), HANDOFF_UNAVAILABLE_MIN_SECONDS)
 
     def get_update_interval(self) -> int:
         """Return the controller refresh interval in seconds."""
